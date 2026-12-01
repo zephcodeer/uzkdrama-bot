@@ -560,13 +560,16 @@ async def add_episode(dorama_id: int, episode_number: int, channel_message_id: i
 
         await db.execute(
 
-            """UPDATE doramas SET total_episodes = (
+            """UPDATE doramas SET
+                total_episodes = MAX(COALESCE(total_episodes, 0), (SELECT COUNT(*) FROM episodes WHERE dorama_id = ?)),
+                status = CASE
+                    WHEN COALESCE(total_episodes, 0) > 0 AND (SELECT COUNT(*) FROM episodes WHERE dorama_id = ?) >= total_episodes
+                    THEN 'Completed'
+                    ELSE status
+                END
+               WHERE id = ?""",
 
-                SELECT COUNT(*) FROM episodes WHERE dorama_id = ?
-
-            ) WHERE id = ?""",
-
-            (dorama_id, dorama_id)
+            (dorama_id, dorama_id, dorama_id)
 
         )
 
