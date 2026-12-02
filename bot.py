@@ -943,9 +943,9 @@ async def send_episode(user_id: int, dorama_id: int, ep_num: int, bot: Bot):
 
 
 
-    # Qulf tekshiruvi (Episodes 4+ require referral or VIP)
-
-    unlocked, reason, current_refs, req_refs = await db.is_user_unlocked(user_id, ep_num, config.ADMIN_ID)
+    # Qulf tekshiruvi (Episodes 4+ or 21+ for micro-dramas require referral or VIP)
+    is_micro = (d.get("category") == "duanju") or ("micro" in (d.get("genre") or "").lower())
+    unlocked, reason, current_refs, req_refs = await db.is_user_unlocked(user_id, ep_num, config.ADMIN_ID, is_micro_drama=is_micro)
 
     if not unlocked:
 
@@ -1294,15 +1294,17 @@ async def cb_get_ep(call: CallbackQuery, bot: Bot):
         await safe_answer(call)
         return
 
-    unlocked, reason, current_refs, req_refs = await db.is_user_unlocked(call.from_user.id, ep_num, config.ADMIN_ID)
+    is_micro = (d.get("category") == "duanju") or ("micro" in (d.get("genre") or "").lower())
+    unlocked, reason, current_refs, req_refs = await db.is_user_unlocked(call.from_user.id, ep_num, config.ADMIN_ID, is_micro_drama=is_micro)
     if not unlocked:
         bot_info = await bot.get_me()
         needed = max(1, req_refs - current_refs)
         await safe_answer(call, f"{ep_num}-qism qulflangan! Yana {needed} ta do'st kerak.", show_alert=True)
+        free_msg = "1–20-qismlar" if is_micro else "1, 2 va 3-qismlar"
         lock_text = (
             f"{ce('lock')} <b>{ep_num}-QISM QULFLANGAN!</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"Hurmatli <b>{html.escape(call.from_user.first_name or 'Foydalanuvchi')}</b>, 1, 2 va 3-qismlar mutlaqo bepul.\n\n"
+            f"Hurmatli <b>{html.escape(call.from_user.first_name or 'Foydalanuvchi')}</b>, {free_msg} mutlaqo bepul.\n\n"
             f"{ce('stats')} Sizning takliflaringiz: <b>{current_refs} ta</b>\n"
             f"{ce('target')} <b>{ep_num}-qism uchun talab:</b> <b>{req_refs} ta</b> do'st "
             f"<i>(Yana <b>{needed} ta</b> do'stingiz botga kirishi kerak)</i>.\n\n"

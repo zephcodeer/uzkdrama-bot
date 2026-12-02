@@ -1429,13 +1429,14 @@ async def get_user(tg_id: int):
 
 
 
-async def is_user_unlocked(tg_id: int, episode_number: int, admin_id: int = 0) -> tuple[bool, str, int, int]:
+async def is_user_unlocked(tg_id: int, episode_number: int, admin_id: int = 0, is_micro_drama: bool = False) -> tuple[bool, str, int, int]:
 
     """
 
-    1, 2, 3-qismlar barcha uchun ochiq.
+    Oddiy doramalar: 1, 2, 3-qismlar barcha uchun ochiq.
+    Mini dramalar (duanju / micro-drama): 1-20-qismlar barcha uchun ochiq.
 
-    4-qism va undan keyingilar:
+    Keyingi qismlar:
 
     - Admin va VIP uchun doim ochiq (hech qachon qulflanmaydi)
 
@@ -1445,7 +1446,9 @@ async def is_user_unlocked(tg_id: int, episode_number: int, admin_id: int = 0) -
 
     """
 
-    if episode_number <= 3:
+    free_limit = 20 if is_micro_drama else 3
+
+    if episode_number <= free_limit:
 
         return True, "free", 0, 0
 
@@ -1463,7 +1466,7 @@ async def is_user_unlocked(tg_id: int, episode_number: int, admin_id: int = 0) -
 
     if not user:
 
-        return False, "locked", 0, max(1, episode_number - 3)
+        return False, "locked", 0, max(1, episode_number - free_limit)
 
 
 
