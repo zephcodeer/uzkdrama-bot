@@ -21,6 +21,7 @@ import html
 import json
 import logging
 import os
+import random
 from pathlib import Path
 import re
 import sqlite3
@@ -596,6 +597,15 @@ async def find_dorama_id(
         # Token set match (prevents 'Baxt' from matching 'Baxt qasri')
         if target_tokens == db_tokens:
             return d_id
+
+        # Subset token match for 3+ word titles (e.g. 'Doktor X: Oq Xalatli Mafia' vs 'Doktor X, Oq Mafia')
+        if len(db_tokens) >= 3 and len(target_tokens) >= 3:
+            if db_tokens.issubset(target_tokens) or target_tokens.issubset(db_tokens):
+                # Ensure no season/number mismatch (e.g. '2', '3')
+                db_nums = {t for t in db_tokens if t.isdigit()}
+                target_nums = {t for t in target_tokens if t.isdigit()}
+                if db_nums == target_nums:
+                    return d_id
 
         # High-threshold SequenceMatcher only when token counts are very close
         if abs(len(target_tokens) - len(db_tokens)) <= 1:
@@ -1422,7 +1432,25 @@ async def run_listener(dry_run: bool = False):
     storage_lock = asyncio.Lock()
 
     # 2. Register real-time push event listener for donor channels
+    async def _human_mark_read(chat_id: int, msg_id: int):
+        try:
+            await asyncio.sleep(random.uniform(2.0, 5.0))
+            await client.send_read_acknowledge(chat_id, max_id=msg_id)
+        except Exception:
+            pass
+
+    async def _catchup_mark_all_donors_read(cids: list[int]):
+        await asyncio.sleep(5)
+        for cid in cids:
+            try:
+                await client.send_read_acknowledge(cid)
+                await asyncio.sleep(random.uniform(1.5, 3.0))
+            except Exception:
+                pass
+
     if target_ids:
+        track_background_task(_catchup_mark_all_donors_read(target_ids))
+
         @client.on(events.NewMessage(chats=target_ids))
         async def handle_new_media(event: events.NewMessage.Event):
             lock = channel_locks.get(event.chat_id)
@@ -1430,6 +1458,8 @@ async def run_listener(dry_run: bool = False):
                 return
             async with lock:
                 await process_donor_message(client, event.message, dry_run=dry_run, advance_state=not dry_run)
+                if not dry_run and event.message and event.message.id:
+                    track_background_task(_human_mark_read(event.chat_id, event.message.id))
     else:
         logger.warning("No donor target_ids configured; skipping donor NewMessage handler.")
 
