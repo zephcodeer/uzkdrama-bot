@@ -944,7 +944,8 @@ async def send_episode(user_id: int, dorama_id: int, ep_num: int, bot: Bot):
 
 
     # Qulf tekshiruvi (Episodes 4+ or 21+ for micro-dramas require referral or VIP)
-    is_micro = (d.get("category") == "duanju") or ("micro" in (d.get("genre") or "").lower())
+    d = await db.get_dorama_by_id(dorama_id)
+    is_micro = bool(d and ((d.get("category") == "duanju") or ("micro" in (d.get("genre") or "").lower())))
     unlocked, reason, current_refs, req_refs = await db.is_user_unlocked(user_id, ep_num, config.ADMIN_ID, is_micro_drama=is_micro)
 
     if not unlocked:
@@ -1294,7 +1295,8 @@ async def cb_get_ep(call: CallbackQuery, bot: Bot):
         await safe_answer(call)
         return
 
-    is_micro = (d.get("category") == "duanju") or ("micro" in (d.get("genre") or "").lower())
+    d = await db.get_dorama_by_id(d_id)
+    is_micro = bool(d and ((d.get("category") == "duanju") or ("micro" in (d.get("genre") or "").lower())))
     unlocked, reason, current_refs, req_refs = await db.is_user_unlocked(call.from_user.id, ep_num, config.ADMIN_ID, is_micro_drama=is_micro)
     if not unlocked:
         bot_info = await bot.get_me()
