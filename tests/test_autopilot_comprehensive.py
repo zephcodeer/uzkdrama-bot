@@ -302,5 +302,7 @@ def test_run_listener_empty_targets_and_clean_shutdown(tmp_path):
 
     asyncio.run(run())
     # Only STORAGE_CHANNEL_ID handler should be registered, never empty chats=[]
-    assert len(handlers_registered) == 1
-    assert handlers_registered[0].chats == {autopilot.STORAGE_CHANNEL_ID} or handlers_registered[0].chats == [autopilot.STORAGE_CHANNEL_ID]
+    # Dramalar: NewMessage + MessageEdited, never an empty chats=[] donor handler
+    assert len(handlers_registered) == 2
+    for h in handlers_registered:
+        assert h.chats == {autopilot.STORAGE_CHANNEL_ID} or h.chats == [autopilot.STORAGE_CHANNEL_ID]

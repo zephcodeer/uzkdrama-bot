@@ -35,3 +35,6 @@ mover_test.html
 # User Database & Persistent State (NEVER TOUCHED BY GIT)
 userdata.db
 userdata.db*
+
+# graphify
+graphify-out/

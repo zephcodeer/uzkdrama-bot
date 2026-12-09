@@ -98,7 +98,9 @@ def test_failed_forward_does_not_create_empty_dorama(tmp_path):
             patch.object(autopilot, "update_channel_state") as state,
         ):
             assert not await autopilot.process_donor_message(client, msg)
-            state.assert_not_called()
+            # Vaqtinchalik xato: kursor siljiydi, lekin post yo'qolmaydi — navbatga tushadi
+            state.assert_called_once_with(msg.chat_id, msg.id)
+            assert [i.reason for i in autopilot.get_unresolved_queue().due()] == ["error"]
 
     asyncio.run(run())
     with sqlite3.connect(db_path) as db:

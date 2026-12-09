@@ -5062,6 +5062,62 @@ def _save_pending_drops(data: dict) -> None:
     os.replace(tmp, PENDING_DROPS_PATH)
 
 
+def _pending_item_from_text(msg_id: str, txt: str) -> dict:
+    """Rebuild a pending drop from the admin message text (hosted bot has no pending_drops.json)."""
+    m_title = re.search(r"Nomi:\s*(.+)", txt)
+    m_ep = re.search(r"Qism:\s*(\d+)", txt)
+    m_q = re.search(r"\((\d+p)\)", txt)
+    quality = m_q.group(1) if m_q else "720p"
+    raw_title = m_title.group(1).strip() if m_title else f"Dorama #{msg_id}"
+    first_id = int(msg_id) if str(msg_id).isdigit() else 0
+    items = []
+    m_list = re.search(r"Qismlar:\s*(.+)", txt)
+    if m_list:
+        for label, sid in re.findall(r"([\d,\-]+)=(\d+)", m_list.group(1)):
+            if "," in label:
+                eps = [int(x) for x in label.split(",") if x]
+            elif "-" in label:
+                lo, hi = (int(x) for x in label.split("-", 1))
+                eps = list(range(lo, hi + 1))
+            else:
+                eps = [int(label)]
+            items.append({"storage_msg_id": int(sid), "ep_list": eps, "quality": quality, "size": 0})
+    if not items:
+        items = [{"storage_msg_id": first_id, "ep_list": [int(m_ep.group(1)) if m_ep else 1], "quality": quality, "size": 0}]
+    return {
+        "raw_title": raw_title,
+        "ep_list": items[0]["ep_list"],
+        "quality": quality,
+        "size": 0,
+        "storage_msg_id": items[0]["storage_msg_id"],
+        "is_micro": False,
+        "items": items,
+    }
+
+
+def _pending_sub_items(item: dict) -> list:
+    return item.get("items") or [
+        {
+            "storage_msg_id": item["storage_msg_id"],
+            "ep_list": item["ep_list"],
+            "quality": item["quality"],
+            "size": item.get("size", 0),
+        }
+    ]
+
+
+def _pending_all_eps(item: dict) -> list:
+    return sorted({e for sub in _pending_sub_items(item) for e in sub["ep_list"]})
+
+
+async def _ingest_pending_item(ap, dorama_id: int, item: dict) -> None:
+    for sub in _pending_sub_items(item):
+        await ap.ingest_episodes_to_db(
+            dorama_id, sub["ep_list"], sub["storage_msg_id"], sub["quality"], sub.get("size", 0),
+            allow_same_quality_update=True,
+        )
+
+
 @router.callback_query(F.data.startswith("dd_cancel:"))
 async def cb_dd_cancel(call: CallbackQuery):
     if call.from_user.id not in config.ADMIN_IDS:
@@ -5088,22 +5144,7 @@ async def cb_dd_new(call: CallbackQuery):
             _save_pending_drops(pending)
 
     if not item:
-        # Fallback: parse info directly from call.message.text
-        txt = call.message.text or ""
-        m_title = re.search(r"Nomi:\s*(.+)", txt)
-        m_ep = re.search(r"Qism:\s*(\d+)", txt)
-        m_q = re.search(r"\((\d+p)\)", txt)
-        ep_num = int(m_ep.group(1)) if m_ep else 1
-        quality = m_q.group(1) if m_q else "720p"
-        raw_title = m_title.group(1).strip() if m_title else f"Dorama #{msg_id}"
-        item = {
-            "raw_title": raw_title,
-            "ep_list": [ep_num],
-            "quality": quality,
-            "size": 0,
-            "storage_msg_id": int(msg_id) if msg_id.isdigit() else 0,
-            "is_micro": False
-        }
+        item = _pending_item_from_text(msg_id, call.message.text or "")
 
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts"))
@@ -5112,15 +5153,13 @@ async def cb_dd_new(call: CallbackQuery):
         dorama_id = await ap.create_new_dorama(conn, item["raw_title"], is_micro_drama=item.get("is_micro", False))
     if not dorama_id:
         return await call.answer("Dorama yaratib bo'lmadi.", show_alert=True)
-    await ap.ingest_episodes_to_db(
-        dorama_id, item["ep_list"], item["storage_msg_id"], item["quality"], item["size"], allow_same_quality_update=True
-    )
+    await _ingest_pending_item(ap, dorama_id, item)
     try:
         await asyncio.to_thread(ap.publish_catalog_snapshot, ap.DB_PATH)
     except Exception:
         pass
     await call.message.edit_text(
-        f"✅ <b>Yangi dorama qo'shildi!</b>\n🎬 {html.escape(item['raw_title'])} (ID: {dorama_id})\n🎞 Qismlar: {item['ep_list']}",
+        f"✅ <b>Yangi dorama qo'shildi!</b>\n🎬 {html.escape(item['raw_title'])} (ID: {dorama_id})\n🎞 Qismlar: {_pending_all_eps(item)}",
         parse_mode="HTML",
     )
     await call.answer("Qo'shildi!")
@@ -5139,22 +5178,8 @@ async def cb_dd_attach(call: CallbackQuery, state: FSMContext):
         if msg_id in pending:
             raw_title = pending[msg_id].get("raw_title", raw_title)
         else:
-            # Fallback: parse info directly from call.message.text
-            txt = call.message.text or ""
-            m_title = re.search(r"Nomi:\s*(.+)", txt)
-            m_ep = re.search(r"Qism:\s*(\d+)", txt)
-            m_q = re.search(r"\((\d+p)\)", txt)
-            ep_num = int(m_ep.group(1)) if m_ep else 1
-            quality = m_q.group(1) if m_q else "720p"
-            raw_title = m_title.group(1).strip() if m_title else raw_title
-            fallback_item = {
-                "raw_title": raw_title,
-                "ep_list": [ep_num],
-                "quality": quality,
-                "size": 0,
-                "storage_msg_id": int(msg_id) if msg_id.isdigit() else 0,
-                "is_micro": False
-            }
+            fallback_item = _pending_item_from_text(msg_id, call.message.text or "")
+            raw_title = fallback_item["raw_title"]
 
     await state.set_state(AdminDirectDropState.waiting_code)
     await state.update_data(dd_msg_id=msg_id, fallback_item=fallback_item)
@@ -5199,11 +5224,9 @@ async def msg_dd_attach_code(message: Message, state: FSMContext):
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts"))
     import autopilot_donor_listener as ap
-    await ap.ingest_episodes_to_db(
-        d["id"], item["ep_list"], item["storage_msg_id"], item["quality"], item.get("size", 0), allow_same_quality_update=True
-    )
+    await _ingest_pending_item(ap, d["id"], item)
     await message.answer(
-        f"✅ <b>Biriktirildi!</b>\n🎬 {html.escape(d['title'])} (Kod: <code>{code}</code>)\n🎞 Qismlar: {item['ep_list']}",
+        f"✅ <b>Biriktirildi!</b>\n🎬 {html.escape(d['title'])} (Kod: <code>{code}</code>)\n🎞 Qismlar: {_pending_all_eps(item)}",
         parse_mode="HTML",
     )
 

@@ -55,6 +55,21 @@ import config  # noqa: E402
 import database  # noqa: E402
 from database import invalidate_search_cache, normalize_search_text, slugify  # noqa: E402
 from scripts.catalog_sync import publish_catalog_snapshot  # noqa: E402
+from scripts.autopilot_matcher import get_index as get_catalog_index  # noqa: E402
+from scripts.autopilot_drops import DropItem, pending_entry, resolve_batch  # noqa: E402
+from scripts.autopilot_reupload import (  # noqa: E402
+    ReuploadPolicy,
+    ReuploadSkipped,
+    reupload_message,
+)
+from scripts.autopilot_trust import ChannelReputation  # noqa: E402
+from scripts.autopilot_unresolved import UnresolvedQueue  # noqa: E402
+from scripts.autopilot_text import (  # noqa: E402
+    is_generic_title,
+    strip_markup_for_episodes,
+    title_key,
+    title_variants,
+)
 
 try:
     from notifications import notify_subscribers_async
@@ -358,6 +373,8 @@ def parse_episodes(
 
     # Normalize Unicode (e.g., mathematical bold '𝐪𝐢𝐬𝐦' -> 'qism')
     norm_text = unicodedata.normalize("NFKC", text)
+    # Telegram markdown emphasis must not split "**4**-qism" into "4**-qism"
+    norm_text = strip_markup_for_episodes(norm_text)
 
     # Strip age limits like '16-18 yosh' and year ranges like '2024-2025'
     cleaned_text = RE_AGE_FILTER.sub("", norm_text)
@@ -553,6 +570,8 @@ def clean_dorama_title(text: str) -> str:
     ).strip(" _*~`-–—:/|\"'«»“”()")
     if re.search(r"(?:https?://|t\.me/)", candidate, re.I):
         return ""
+    if is_generic_title(candidate):
+        return ""
     return candidate
 
 
@@ -561,74 +580,12 @@ async def find_dorama_id(
     raw_title: str,
     is_micro_drama: bool = False,
 ) -> Optional[int]:
-    """High-accuracy anti-collision read-only dorama lookup."""
+    """High-accuracy anti-collision read-only dorama lookup (folded keys, cached catalog)."""
     clean_target = clean_dorama_title(raw_title)
     if not clean_target or len(clean_target) < 2:
         return None
-
-    norm_target = normalize_search_text(clean_target)
-    if not norm_target:
-        return None
-    norm_target_no_num = re.sub(r"\s+\d{1,4}$", "", norm_target).strip()
-    target_tokens = set(norm_target.split())
-    collapsed_target = norm_target.replace(" ", "")
-
-    async with db.execute("SELECT id, title, aliases, code FROM doramas") as cur:
-        rows = await cur.fetchall()
-
-    best_match_id = None
-    best_score = 0.0
-
-    for d_id, title, aliases, code in rows:
-        norm_t = normalize_search_text(title or "")
-        db_tokens = set(norm_t.split())
-
-        # Exact match (or match against title without parenthetical suffix like 'Daha 17 (Hali 17)')
-        base_title = re.sub(r"\s*\([^)]*\)", "", title or "").strip()
-        norm_base = normalize_search_text(base_title)
-        if (
-            norm_target == norm_t
-            or (len(norm_base) >= 4 and norm_target == norm_base)
-            or (len(collapsed_target) >= 6 and collapsed_target == norm_t.replace(" ", ""))
-            or (len(norm_target_no_num) >= 4 and (norm_target_no_num == norm_t or norm_target_no_num == norm_base))
-        ):
-            return d_id
-
-        # Token set match (prevents 'Baxt' from matching 'Baxt qasri')
-        if target_tokens == db_tokens:
-            return d_id
-
-        # Subset token match for 3+ word titles (e.g. 'Doktor X: Oq Xalatli Mafia' vs 'Doktor X, Oq Mafia')
-        if len(db_tokens) >= 3 and len(target_tokens) >= 3:
-            if db_tokens.issubset(target_tokens) or target_tokens.issubset(db_tokens):
-                # Ensure no season/number mismatch (e.g. '2', '3')
-                db_nums = {t for t in db_tokens if t.isdigit()}
-                target_nums = {t for t in target_tokens if t.isdigit()}
-                if db_nums == target_nums:
-                    return d_id
-
-        # High-threshold SequenceMatcher only when token counts are very close
-        if abs(len(target_tokens) - len(db_tokens)) <= 1:
-            score = SequenceMatcher(None, norm_target, norm_t).ratio()
-            if score > 0.88 and score > best_score:
-                best_score = score
-                best_match_id = d_id
-
-        # Aliases match
-        if aliases:
-            for alias in str(aliases).split(","):
-                norm_a = normalize_search_text(alias.strip())
-                if norm_a and (
-                    norm_target == norm_a
-                    or (len(collapsed_target) >= 6 and collapsed_target == norm_a.replace(" ", ""))
-                    or (len(norm_target_no_num) >= 4 and norm_target_no_num == norm_a)
-                ):
-                    return d_id
-
-    if best_match_id and best_score >= 0.88:
-        return best_match_id
-
-    return None
+    index = await get_catalog_index(db)
+    return index.find(clean_target)
 
 
 async def upgrade_dorama_to_micro(db: aiosqlite.Connection, dorama_id: int):
@@ -924,6 +881,56 @@ async def send_admin_notification(
 
 STATE_FILE = BASE_DIR / "scripts" / "autopilot_state.json"
 RESTRICTED_CHANNELS_FILE = BASE_DIR / "scripts" / "autopilot_restricted_channels.json"
+UNRESOLVED_FILE = BASE_DIR / "scripts" / "autopilot_unresolved.json"
+TRUST_STATE_FILE = BASE_DIR / "scripts" / "autopilot_channel_trust.json"
+TRUST_OVERRIDES_FILE = BASE_DIR / "scripts" / "autopilot_channel_overrides.json"
+PENDING_DROPS_FILE = BASE_DIR / "scripts" / "pending_drops.json"
+BLOCKED_REPORT_FILE = BASE_DIR / "scripts" / "autopilot_blocked_channels.json"
+REUPLOAD_TMP_DIR = BASE_DIR / "scripts" / "_reupload_tmp"
+OWN_STORAGE_IDS: set = set()  # autopilot o'zi storage'ga yuborgan xabarlar
+NEW_DORAMA_MIN_RANK = 2  # yangi dorama faqat 720p+ (noma'lum sifat o'tadi)
+
+
+def get_unresolved_queue() -> UnresolvedQueue:
+    return UnresolvedQueue(UNRESOLVED_FILE)
+
+
+def get_reputation() -> ChannelReputation:
+    return ChannelReputation(TRUST_STATE_FILE, TRUST_OVERRIDES_FILE)
+
+
+def _is_restricted_chat(chat, chat_id: int) -> bool:
+    if getattr(chat, "noforwards", False) is True:
+        return True
+    try:
+        with _RESTRICTED_LOCK:
+            if RESTRICTED_CHANNELS_FILE.exists():
+                with open(RESTRICTED_CHANNELS_FILE, "r", encoding="utf-8") as rf:
+                    return str(chat_id) in json.load(rf)
+    except Exception:
+        pass
+    return False
+
+
+def _remember_restricted(chat_id: int, chat_title: str, chat_username: str):
+    try:
+        with _RESTRICTED_LOCK:
+            restricted = {}
+            if RESTRICTED_CHANNELS_FILE.exists():
+                with open(RESTRICTED_CHANNELS_FILE, "r", encoding="utf-8") as rf:
+                    restricted = json.load(rf)
+            restricted[str(chat_id)] = {"title": chat_title, "username": chat_username}
+            _atomic_write_json(RESTRICTED_CHANNELS_FILE, restricted)
+    except Exception:
+        pass
+
+
+def _safe_reputation(action: str, *args):
+    try:
+        return getattr(get_reputation(), action)(*args)
+    except Exception as e:
+        logger.debug(f"Reputation {action} skipped: {e}")
+        return None
 
 
 def load_sync_state() -> dict:
@@ -963,43 +970,61 @@ def update_channel_state(chat_id: int, msg_id: int):
                 logger.warning(f"Error saving {STATE_FILE}: {e}")
 
 
-async def warm_up_channel_entities(client: TelegramClient, target_ids: List[int]):
-    """Pre-warms Telethon entity cache so events.NewMessage never drops updates from unknown peers."""
+async def warm_up_channel_entities(client: TelegramClient, target_ids: List[int]) -> List[int]:
+    """Pre-warms Telethon entity cache so events.NewMessage never drops updates from unknown peers.
+
+    Returns the ids that could NOT be resolved (the account is probably no longer a member).
+    """
     logger.info(f"Warming up entity cache for {len(target_ids)} donor channels...")
-    warmed = 0
-    for idx, cid in enumerate(target_ids):
+    failed: List[int] = []
+
+    async def _try(fn, cid) -> bool:
         try:
-            await client.get_input_entity(cid)
-            warmed += 1
+            await fn(cid)
+            return True
         except FloodWaitError as fe:
             logger.warning(f"Warm-up FloodWait ({cid}): sleeping {fe.seconds + 1}s")
             await asyncio.sleep(fe.seconds + 1)
             try:
-                await client.get_input_entity(cid)
-                warmed += 1
+                await fn(cid)
+                return True
             except Exception as e:
                 logger.debug(f"Could not warm entity for {cid} after FloodWait: {e}")
+                return False
         except Exception:
-            try:
-                await client.get_entity(cid)
-                warmed += 1
-            except FloodWaitError as fe:
-                logger.warning(f"Warm-up get_entity FloodWait ({cid}): sleeping {fe.seconds + 1}s")
-                await asyncio.sleep(fe.seconds + 1)
-                try:
-                    await client.get_entity(cid)
-                    warmed += 1
-                except Exception as e:
-                    logger.debug(f"Could not warm entity for {cid} after FloodWait: {e}")
-            except Exception as e:
-                logger.debug(f"Could not warm entity for {cid}: {e}")
+            return False
+
+    for idx, cid in enumerate(target_ids):
+        if not (await _try(client.get_input_entity, cid) or await _try(client.get_entity, cid)):
+            failed.append(cid)
         if (idx + 1) % 15 == 0:
             await asyncio.sleep(1.0)
+    warmed = len(target_ids) - len(failed)
     logger.info(f"Warm-up complete: {warmed}/{len(target_ids)} channels verified in entity cache.")
+    if failed:
+        logger.warning(f"⚠️ {len(failed)} donor channels are NOT reachable (left/banned/renamed?): {failed[:20]}")
+    return failed
 
 
-async def process_donor_message(client: TelegramClient, msg: Message, dry_run: bool = False, advance_state: bool = True) -> bool:
-    """Core pipeline processing for a donor channel video message."""
+async def process_donor_message(
+    client: TelegramClient,
+    msg: Message,
+    dry_run: bool = False,
+    advance_state: bool = True,
+    allow_reupload: bool = False,
+) -> bool:
+    ok, _retry = await _process_donor_message(client, msg, dry_run, advance_state, allow_reupload)
+    return ok
+
+
+async def _process_donor_message(
+    client: TelegramClient,
+    msg: Message,
+    dry_run: bool = False,
+    advance_state: bool = True,
+    allow_reupload: bool = False,
+) -> Tuple[bool, Optional[str]]:
+    """Core pipeline. Returns (ok, retry_reason); retry_reason None = nothing more to try."""
     text = msg.text or msg.message or ""
     chat_id = msg.chat_id
 
@@ -1011,7 +1036,7 @@ async def process_donor_message(client: TelegramClient, msg: Message, dry_run: b
     is_video, duration, w, h, size = get_video_attributes(msg)
     if not is_video:
         mark_done()
-        return False
+        return False, None
 
     chat = await msg.get_chat()
     chat_title = getattr(chat, "title", "Channel") or ""
@@ -1036,43 +1061,54 @@ async def process_donor_message(client: TelegramClient, msg: Message, dry_run: b
             if duration < 20:
                 logger.debug(f"Skipped ultra-short clip (<20s): {text[:40]}")
                 mark_done()
-                return False
+                return False, None
         elif duration < 90:
             logger.debug(f"Skipped short/edit (<90s): {text[:40]}")
             mark_done()
-            return False
+            return False, None
 
     # 3. Deny-First Subtitle Evaluation (Strict Rejection Precedence)
     is_sub, sub_reason = is_subtitle_release(text)
     if is_sub:
+        _safe_reputation("record", chat_id, "sub")
         logger.info(
             f"⏭ [SUBTITLE BLOCKED] Subtitle marker '{sub_reason}' detected from '{chat_title}': {text[:45]}"
         )
         mark_done()
-        return False
+        return False, None
 
     # 4. Mandatory Uzbek Dubbed indicator for TV doramas and movies
     has_dub, dub_reason = is_uzbek_dubbed(text, chat_title, chat_username)
     if not is_micro:
-        if not has_dub:
-            logger.info(
-                f"⏭ [NON-DUBBED BLOCKED] Post lacks explicit Uzbek dubbed indicator from '{chat_title}': {text[:45]}"
-            )
+        if has_dub:
+            _safe_reputation("record", chat_id, "dub")
+        elif parse_episodes(text, is_micro=False):
+            _safe_reputation("record", chat_id, "unmarked")
+            if _safe_reputation("is_trusted", chat_id):
+                logger.info(f"✅ [TRUSTED CHANNEL] '{chat_title}' accepted without per-post dub marker: {text[:45]}")
+            else:
+                _safe_reputation("record_block", chat_id, chat_title, text[:120])
+                logger.info(
+                    f"⏭ [NON-DUBBED BLOCKED] Post lacks explicit Uzbek dubbed indicator from '{chat_title}': {text[:45]}"
+                )
+                mark_done()
+                return False, None
+        else:
             mark_done()
-            return False
+            return False, None
 
     # 5. Episode Parsing
     ep_list = parse_episodes(text, is_micro=is_micro)
     if not ep_list:
         logger.debug(f"Could not parse episode number from: {text[:40]}")
         mark_done()
-        return False
+        return False, None
 
     # 6. Title Extraction
     raw_title = clean_dorama_title(text)
     if not raw_title or len(raw_title) < 2:
         mark_done()
-        return False
+        return False, None
 
     quality = determine_quality(w, h, text=text)
 
@@ -1083,7 +1119,7 @@ async def process_donor_message(client: TelegramClient, msg: Message, dry_run: b
     if dry_run:
         logger.info(f"[DRY-RUN] Forward to storage & ingest verified. Skipped DB write.")
         mark_done()
-        return True
+        return True, None
 
     # 7. DB Pre-resolution & Orphan Guard
     new_qual_rank = QUALITY_RANKS.get(quality.lower(), 1)
@@ -1096,8 +1132,13 @@ async def process_donor_message(client: TelegramClient, msg: Message, dry_run: b
                 logger.warning(
                     f"⏭ [ORPHAN PREVENTED] '{raw_title}' is a new dorama but incoming episode is {ep_list} (missing Ep 1). Skipping."
                 )
+                get_unresolved_queue().add(chat_id, msg.id, raw_title, ep_list, "orphan")
                 mark_done()
-                return False
+                return False, "orphan"
+            if 0 < new_qual_rank < NEW_DORAMA_MIN_RANK:
+                logger.info(f"⏭ [LOW QUALITY NEW DORAMA] '{raw_title}' is {quality}; waiting for 720p+.")
+                mark_done()
+                return False, None
             needed_eps = list(ep_list)
         else:
             for ep_num in ep_list:
@@ -1119,35 +1160,47 @@ async def process_donor_message(client: TelegramClient, msg: Message, dry_run: b
             f"⏭ [DUPLICATE BLOCKED] '{raw_title}' Ep {ep_list} already exists in DB with equal/better quality ({quality}) from channel '{chat_title}'."
         )
         mark_done()
-        return False
+        return False, None
 
-    # 8. Cloud-to-Cloud Forwarding
-    try:
-        fwd = await client.forward_messages(STORAGE_CHANNEL_ID, msg)
-        storage_msg = fwd if isinstance(fwd, Message) else fwd[0]
-        storage_msg_id = storage_msg.id
-        logger.info(f"Cloud Forwarded to Storage -> msg_id={storage_msg_id} (Needed eps: {needed_eps})")
-    except ChatForwardsRestrictedError:
-        logger.warning(f"Skipped restricted channel '{chat_title}': Forwarding disabled.")
-        try:
-            with _RESTRICTED_LOCK:
-                restricted = {}
-                if RESTRICTED_CHANNELS_FILE.exists():
-                    with open(RESTRICTED_CHANNELS_FILE, "r", encoding="utf-8") as rf:
-                        restricted = json.load(rf)
-                restricted[str(chat_id)] = {"title": chat_title, "username": chat_username}
-                _atomic_write_json(RESTRICTED_CHANNELS_FILE, restricted)
-        except Exception:
-            pass
+    # 8. Cloud-to-Cloud Forwarding (restricted donors: queued, then re-uploaded by the worker)
+    restricted = _is_restricted_chat(chat, chat_id)
+    if restricted and not allow_reupload:
+        get_unresolved_queue().add(chat_id, msg.id, raw_title, needed_eps, "restricted")
+        logger.info(f"🔒 [RESTRICTED] '{chat_title}' forbids forwarding; queued for re-upload: '{raw_title}' Ep {needed_eps}")
         mark_done()
-        return False
+        return False, "restricted"
+    try:
+        if restricted:
+            storage_msg = await reupload_message(client, msg, STORAGE_CHANNEL_ID, REUPLOAD_TMP_DIR, ReuploadPolicy())
+        else:
+            fwd = await client.forward_messages(STORAGE_CHANNEL_ID, msg)
+            storage_msg = fwd if isinstance(fwd, Message) else fwd[0]
+        storage_msg_id = storage_msg.id
+        OWN_STORAGE_IDS.add(storage_msg_id)
+        logger.info(f"Stored -> msg_id={storage_msg_id} (Needed eps: {needed_eps}, restricted={restricted})")
+    except ChatForwardsRestrictedError:
+        logger.warning(f"Restricted channel '{chat_title}': forwarding disabled; queued for re-upload.")
+        _remember_restricted(chat_id, chat_title, chat_username)
+        get_unresolved_queue().add(chat_id, msg.id, raw_title, needed_eps, "restricted")
+        mark_done()
+        return False, "restricted"
+    except ReuploadSkipped as skipped:
+        logger.warning(f"Re-upload skipped ({skipped.reason}) for '{raw_title}' from '{chat_title}'")
+        mark_done()
+        return False, (None if skipped.reason in ("too_big", "no_media") else skipped.reason)
     except FloodWaitError as e:
         logger.warning(f"Telegram FloodWait: waiting {e.seconds} seconds...")
         await asyncio.sleep(e.seconds)
-        return False
+        if advance_state:
+            get_unresolved_queue().add(chat_id, msg.id, raw_title, needed_eps, "flood")
+            mark_done()
+        return False, "flood"
     except Exception as e:
         logger.error(f"Forwarding exception: {e}")
-        return False
+        if advance_state:
+            get_unresolved_queue().add(chat_id, msg.id, raw_title, needed_eps, "error")
+            mark_done()
+        return False, "error"
 
     # 9. Ingest into DB
     async with _CREATE_LOCK:
@@ -1161,7 +1214,7 @@ async def process_donor_message(client: TelegramClient, msg: Message, dry_run: b
                 await upgrade_dorama_to_micro(db, dorama_id)
     if not dorama_id:
         logger.error(f"Could not create dorama for '{raw_title}' after forwarding")
-        return False
+        return False, "error"
 
     ingested = await ingest_episodes_to_db(
         dorama_id,
@@ -1173,7 +1226,7 @@ async def process_donor_message(client: TelegramClient, msg: Message, dry_run: b
     )
     mark_done()
     if not ingested:
-        return False
+        return False, None
 
     schedule_catalog_sync(client)
 
@@ -1199,163 +1252,375 @@ async def process_donor_message(client: TelegramClient, msg: Message, dry_run: b
     except Exception as e:
         logger.warning(f"Admin notification step skipped: {e}")
 
-    return True
+    return True, None
+
+
+def _drop_item_from_message(msg) -> Optional[DropItem]:
+    is_video, duration, w, h, size = get_video_attributes(msg)
+    if not is_video:
+        return None
+    text = getattr(msg, "text", None) or getattr(msg, "message", None) or ""
+    fname = ""
+    media = getattr(msg, "video", None) or getattr(msg, "document", None)
+    for attr in getattr(media, "attributes", None) or []:
+        if isinstance(attr, DocumentAttributeFilename):
+            fname = getattr(attr, "file_name", "") or ""
+            break
+    is_vertical = bool(h > 0 and w > 0 and h > w)
+    has_micro_kw = bool(RE_MICRO_DRAMA.search(text))
+    is_micro = bool((duration == 0 or duration <= 600) and is_vertical) or bool(
+        has_micro_kw and (duration == 0 or duration <= 900)
+    )
+    date = getattr(msg, "date", None)
+    return DropItem(
+        msg_id=int(msg.id),
+        text=text,
+        filename=fname,
+        grouped_id=getattr(msg, "grouped_id", None),
+        quality=determine_quality(w, h, text=text, filename=fname),
+        size=int(size or 0),
+        date=date.timestamp() if hasattr(date, "timestamp") else 0.0,
+        is_micro=is_micro,
+    )
+
+
+def _drop_episodes(text: str) -> Optional[List[int]]:
+    return parse_episodes(text, is_micro=bool(RE_MICRO_DRAMA.search(text)), allow_large_explicit_range=True)
+
+
+def _format_eps_line(group) -> str:
+    parts = []
+    for drop in group:
+        eps = sorted(drop.eps)
+        contiguous = eps == list(range(eps[0], eps[-1] + 1))
+        label = (f"{eps[0]}-{eps[-1]}" if contiguous else ",".join(str(e) for e in eps)) if len(eps) > 1 else str(eps[0])
+        parts.append(f"{label}={drop.item.msg_id}")
+    return ", ".join(parts)
+
+
+def _save_pending(key: str, entry: dict):
+    with _STATE_LOCK:
+        pending = {}
+        if PENDING_DROPS_FILE.exists():
+            try:
+                with open(PENDING_DROPS_FILE, "r", encoding="utf-8") as pf:
+                    pending = json.load(pf)
+            except Exception:
+                pending = {}
+        pending[key] = entry
+        _atomic_write_json(PENDING_DROPS_FILE, pending)
+
+
+async def _send_admin_text(text: str, keyboard=None):
+    try:
+        from aiogram import Bot
+
+        async with Bot(token=config.BOT_TOKEN) as tmp_bot:
+            for admin_id in config.ADMIN_IDS:
+                await tmp_bot.send_message(admin_id, text, parse_mode="HTML", reply_markup=keyboard)
+    except Exception as e:
+        logger.error(f"Failed to send admin message: {e}")
+
+
+async def _ask_admin_about_new_dorama(group):
+    entry = pending_entry(group)
+    key = str(entry["storage_msg_id"])
+    _save_pending(key, entry)
+    eps_all = sorted({e for drop in group for e in drop.eps})
+    ep_str = f"{eps_all[0]}-{eps_all[-1]}" if len(eps_all) > 1 else str(eps_all[0])
+    ask_text = (
+        "❓ <b>YANGI DORAMA TOPILDI (TASDIQLASH KERAK)</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🎬 <b>Nomi:</b> {html.escape(entry['raw_title'])}\n"
+        f"🎞 <b>Qism:</b> {ep_str} ({entry['quality']}) — jami {len(group)} ta video\n"
+        f"🧩 <b>Qismlar:</b> {_format_eps_line(group)}\n"
+        f"💾 <b>Storage ID:</b> {key}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Bazadan mos dorama topilmadi. Nima qilamiz?"
+    )
+    try:
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Yangi dorama qo'shish", callback_data=f"dd_new:{key}")],
+            [InlineKeyboardButton(text="🔗 Mavjud doramaga ulash (Kod)", callback_data=f"dd_attach:{key}")],
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data=f"dd_cancel:{key}")],
+        ])
+    except Exception:
+        kb = None
+    await _send_admin_text(ask_text, kb)
+    logger.info(f"⏸ [DIRECT DROP PENDING] '{entry['raw_title']}' x{len(group)} awaiting admin (key={key})")
+
+
+async def process_direct_batch(client: TelegramClient, msgs, notify_unparsed: bool = True) -> int:
+    """Understand every video dropped into 'Dramalar' together. Returns handled item count."""
+    items = [it for it in (_drop_item_from_message(m) for m in msgs) if it is not None]
+    if not items:
+        return 0
+    texts = {m.id: (getattr(m, "text", None) or getattr(m, "message", None) or "") for m in msgs}
+    batch = resolve_batch(items, title_fn=clean_dorama_title, episodes_fn=_drop_episodes)
+    handled = 0
+    any_ingested = False
+
+    for group in batch.by_title().values():
+        fresh = []
+        async with _open_db() as check_db:
+            for drop in group:
+                async with check_db.execute(
+                    "SELECT dorama_id, episode_number FROM episodes WHERE channel_message_id = ?",
+                    (drop.item.msg_id,),
+                ) as cur:
+                    if await cur.fetchone():
+                        handled += 1
+                        continue
+                fresh.append(drop)
+        if not fresh:
+            continue
+        raw_title = fresh[0].title
+        is_micro = any(d.item.is_micro for d in fresh)
+        async with _CREATE_LOCK:
+            async with _open_db() as db:
+                dorama_id = await find_dorama_id(db, raw_title, is_micro_drama=is_micro)
+        if not dorama_id:
+            await _ask_admin_about_new_dorama(fresh)
+            handled += len(fresh)
+            continue
+
+        ingested_all: List[int] = []
+        for drop in fresh:
+            ingested = await ingest_episodes_to_db(
+                dorama_id, drop.eps, drop.item.msg_id, drop.item.quality, drop.item.size,
+                allow_same_quality_update=True, source_text=texts.get(drop.item.msg_id, ""),
+            )
+            handled += 1
+            ingested_all.extend(ingested or [])
+        if not ingested_all:
+            logger.info(f"ℹ️ [DIRECT DROP] '{raw_title}' already up to date in DB.")
+            continue
+        any_ingested = True
+        try:
+            async with _open_db() as db:
+                async with db.execute("SELECT title, code FROM doramas WHERE id = ?", (dorama_id,)) as cur:
+                    row = await cur.fetchone()
+            best = max(fresh, key=lambda d: QUALITY_RANKS.get(d.item.quality.lower(), 0)).item.quality
+            await send_admin_notification(
+                title=row[0] if row else raw_title,
+                code=row[1] if row else 0,
+                ep_list=sorted(set(ingested_all)),
+                quality=best,
+                file_size=sum(d.item.size for d in fresh),
+                chat_title="Dramalar Hub (Direct Drop)",
+                storage_msg_id=fresh[0].item.msg_id,
+            )
+        except Exception as ne:
+            logger.debug(f"[DIRECT DROP] Admin notification error: {ne}")
+
+    if any_ingested:
+        schedule_catalog_sync(client)
+
+    if batch.unparsed:
+        logger.warning(f"⚠️ [DIRECT DROP] {len(batch.unparsed)} videos not understood: {[u.msg_id for u in batch.unparsed]}")
+        if notify_unparsed:
+            ids = ", ".join(str(u.msg_id) for u in batch.unparsed[:30])
+            await _send_admin_text(
+                f"⚠️ <b>Dramalar:</b> {len(batch.unparsed)} ta videoning nomi yoki qism raqami tushunilmadi "
+                f"(izoh/fayl nomini tuzating — avtomatik qayta o'qiladi).\nStorage ID: <code>{ids}</code>"
+            )
+    return handled
 
 
 async def process_direct_storage_message(client: TelegramClient, msg: Message) -> bool:
-    """Instant Ingestion Hub for our own STORAGE_CHANNEL ('Dramalar').
-    When admin drops or forwards videos (single or batch of 1-22 episodes) directly into Dramalar,
-    this function immediately parses title, episodes, links to DB, and syncs the catalog.
-    Zero donor heuristic blocks.
-    """
-    text = msg.text or msg.message or ""
-    is_video, duration, w, h, size = get_video_attributes(msg)
-    if not is_video:
-        return False
+    """Single-message compatibility wrapper around the batch processor."""
+    return (await process_direct_batch(client, [msg], notify_unparsed=False)) > 0
 
-    fname = ""
-    media = msg.video or msg.document
-    if media and hasattr(media, "attributes"):
-        for attr in media.attributes:
-            if isinstance(attr, DocumentAttributeFilename):
-                fname = getattr(attr, "file_name", "") or ""
-                if not text and fname:
-                    text = fname.replace("_", " ").rsplit(".", 1)[0]
-                break
 
-    if not text:
-        logger.warning(f"⚠️ [DIRECT DROP] Video message {msg.id} in Dramalar has no caption or filename.")
-        return False
+class DropBuffer:
+    """Collects videos dropped within a short window and processes them as one batch."""
 
-    raw_title = clean_dorama_title(text)
-    if not raw_title or len(raw_title) < 2:
-        logger.warning(f"⚠️ [DIRECT DROP] Could not parse dorama title from: {text[:50]}")
-        return False
+    def __init__(self, client, quiet: float = 3.0, max_wait: float = 15.0, on_done=None):
+        self._client = client
+        self._quiet, self._max_wait = quiet, max_wait
+        self._on_done = on_done
+        self._msgs: dict = {}
+        self._seen: set = set()
+        self._task = None
+        self._first = 0.0
+        self._last = 0.0
 
-    is_vertical = bool(h > 0 and w > 0 and h > w)
-    has_micro_kw = bool(RE_MICRO_DRAMA.search(text))
-    is_micro = bool(
-        (duration == 0 or duration <= 600) and is_vertical
-    ) or bool(has_micro_kw and (duration == 0 or duration <= 900))
+    def add(self, msg, force: bool = False) -> bool:
+        mid = getattr(msg, "id", None)
+        if mid is None or (mid in self._seen and not force):
+            return False
+        self._seen.add(mid)
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        if not self._msgs:
+            self._first = now
+        self._msgs[mid] = msg
+        self._last = now
+        if self._task is None or self._task.done():
+            self._task = loop.create_task(self._flusher())
+        return True
 
-    ep_list = parse_episodes(text, is_micro=is_micro, allow_large_explicit_range=True)
-    if not ep_list:
-        logger.warning(f"⚠️ [DIRECT DROP] Could not parse episode number(s) from: {text[:50]}")
-        return False
-
-    quality = determine_quality(w, h, text=text, filename=fname)
-    storage_msg_id = msg.id
-
-    logger.info(
-        f"🎯 [DIRECT DROP DETECTED] '{raw_title}' Ep {ep_list} ({quality}, {size}b) in Dramalar (msg_id={storage_msg_id})"
-    )
-
-    # Check cross-collision BEFORE creating a new dorama row in DB
-    async with _open_db() as check_db:
-        async with check_db.execute(
-            "SELECT dorama_id, episode_number FROM episodes WHERE channel_message_id = ?",
-            (storage_msg_id,),
-        ) as cur:
-            collision = await cur.fetchone()
-            if collision:
-                logger.info(
-                    f"ℹ️ [DIRECT DROP] Msg {storage_msg_id} already bound to Dorama {collision[0]} Ep {collision[1]}. Skipping redundant creation."
-                )
-                return True
-
-    async with _CREATE_LOCK:
-        async with _open_db() as db:
-            dorama_id = await find_dorama_id(db, raw_title, is_micro_drama=is_micro)
-
-    if not dorama_id:
-        # Ask admin for confirmation instead of blindly creating a duplicate dorama
-        pending_file = BASE_DIR / "scripts" / "pending_drops.json"
-        with _STATE_LOCK:
-            pending = {}
-            if pending_file.exists():
+    async def _flusher(self):
+        loop = asyncio.get_running_loop()
+        tick = 0.02 if self._quiet < 0.5 else 0.5
+        while self._msgs:
+            await asyncio.sleep(tick)
+            now = loop.time()
+            if now - self._last >= self._quiet or now - self._first >= self._max_wait:
+                batch = [self._msgs[k] for k in sorted(self._msgs) if k not in OWN_STORAGE_IDS]
+                self._msgs = {}
+                if not batch:
+                    continue
                 try:
-                    with open(pending_file, "r", encoding="utf-8") as pf:
-                        pending = json.load(pf)
-                except Exception:
-                    pending = {}
-            pending[str(storage_msg_id)] = {
-                "raw_title": raw_title,
-                "ep_list": ep_list,
-                "quality": quality,
-                "size": size,
-                "storage_msg_id": storage_msg_id,
-                "is_micro": is_micro,
-            }
-            _atomic_write_json(pending_file, pending)
+                    await process_direct_batch(self._client, batch)
+                    if self._on_done:
+                        self._on_done(batch)
+                except Exception as e:
+                    logger.warning(f"Direct drop batch failed: {e}")
+                    for m in batch:
+                        self._seen.discard(m.id)
 
-        ep_str = f"{min(ep_list)}-{max(ep_list)}-qismlar" if len(ep_list) > 1 else f"{ep_list[0]}-qism"
-        ask_text = (
-            f"❓ <b>YANGI DORAMA TOPILDI (TASDIQLASH KERAK)</b>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"🎬 <b>Nomi:</b> {raw_title}\n"
-            f"🎞 <b>Qism:</b> {ep_str} ({quality})\n"
-            f"💾 <b>Storage ID:</b> {storage_msg_id}\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"Bazadan mos dorama topilmadi. Nima qilamiz?"
-        )
+    async def drain(self):
+        while self._task is not None and not self._task.done():
+            await self._task
+
+
+STORAGE_POLL_INTERVAL = 45
+
+
+async def storage_poll_loop(client: TelegramClient, buffer: DropBuffer):
+    """Safety net: also catch drops whose live event never arrived."""
+    while True:
         try:
-            from aiogram import Bot
-            from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-            ask_kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="✅ Yangi dorama qo'shish", callback_data=f"dd_new:{storage_msg_id}")],
-                [InlineKeyboardButton(text="🔗 Mavjud doramaga ulash (Kod)", callback_data=f"dd_attach:{storage_msg_id}")],
-                [InlineKeyboardButton(text="❌ Bekor qilish", callback_data=f"dd_cancel:{storage_msg_id}")],
-            ])
-            async with Bot(token=config.BOT_TOKEN) as tmp_bot:
-                for admin_id in config.ADMIN_IDS:
-                    await tmp_bot.send_message(admin_id, ask_text, parse_mode="HTML", reply_markup=ask_kb)
+            await asyncio.sleep(STORAGE_POLL_INTERVAL)
+            last = load_sync_state().get(str(STORAGE_CHANNEL_ID), 0)
+            if last <= 0:
+                continue
+            async for m in client.iter_messages(STORAGE_CHANNEL_ID, min_id=last, limit=100, reverse=True):
+                buffer.add(m)
+        except asyncio.CancelledError:
+            break
+        except FloodWaitError as fe:
+            await asyncio.sleep(fe.seconds + 1)
         except Exception as e:
-            logger.error(f"Failed to send direct-drop confirmation to admin: {e}")
-        logger.info(f"⏸ [DIRECT DROP PENDING] Awaiting admin confirmation for '{raw_title}' (msg_id={storage_msg_id})")
-        return True
+            logger.debug(f"Storage poll error: {e}")
 
-    if not dorama_id:
-        logger.error(f"❌ [DIRECT DROP] Failed to find or create dorama for '{raw_title}'")
-        return False
 
-    ingested = await ingest_episodes_to_db(
-        dorama_id,
-        ep_list,
-        storage_msg_id,
-        quality,
-        size,
-        allow_same_quality_update=True,
-        source_text=text,
-    )
-    if not ingested:
-        logger.info(f"ℹ️ [DIRECT DROP] Ep {ep_list} already up to date in DB.")
-        return True
+UNRESOLVED_INTERVAL = 90
+MAX_UNRESOLVED_ATTEMPTS = 8
 
-    schedule_catalog_sync(client)
 
-    # Deliver Telegram notification to admin
+async def run_unresolved_pass(client: TelegramClient, channel_locks: Optional[dict] = None, dry_run: bool = False) -> int:
+    """Retry every due queued post once. Returns how many were resolved."""
+    if dry_run:
+        return 0
+    queue = get_unresolved_queue()
+    expired = queue.expire()
+    if expired:
+        logger.info(f"🗑 {expired} unresolved posts expired (TTL).")
+    resolved = 0
+    for item in queue.due():
+        if item.attempts >= MAX_UNRESOLVED_ATTEMPTS:
+            logger.warning(f"Giving up on {item.key} ('{item.title}', {item.reason}) after {item.attempts} attempts")
+            queue.resolve(item.key)
+            continue
+        try:
+            msg = await client.get_messages(item.chat_id, ids=item.msg_id)
+            if not msg:
+                queue.resolve(item.key)
+                continue
+            lock = (channel_locks or {}).get(item.chat_id)
+            if lock is not None:
+                async with lock:
+                    ok, retry = await _process_donor_message(
+                        client, msg, dry_run=dry_run, advance_state=False, allow_reupload=True
+                    )
+            else:
+                ok, retry = await _process_donor_message(
+                    client, msg, dry_run=dry_run, advance_state=False, allow_reupload=True
+                )
+        except FloodWaitError as fe:
+            logger.warning(f"Unresolved pass FloodWait: sleeping {fe.seconds + 1}s")
+            await asyncio.sleep(fe.seconds + 1)
+            continue
+        except Exception as e:
+            logger.warning(f"Unresolved retry failed for {item.key}: {e}")
+            queue.mark_attempt(item.key)
+            continue
+        if ok or retry is None:
+            queue.resolve(item.key)
+            resolved += 1 if ok else 0
+        else:
+            queue.mark_attempt(item.key)
+    return resolved
+
+
+async def unresolved_worker(client: TelegramClient, channel_locks: dict, dry_run: bool = False):
+    while True:
+        try:
+            await asyncio.sleep(UNRESOLVED_INTERVAL)
+            await run_unresolved_pass(client, channel_locks, dry_run=dry_run)
+            _log_blocked_summary()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.warning(f"Unresolved worker error: {e}")
+
+
+_LAST_BLOCKED_LOG = 0.0
+
+
+def _log_blocked_summary(now: Optional[float] = None, every: float = 3600.0):
+    """Hourly: which channels post Uzbek-looking episodes without the dub marker."""
+    import time as _time
+
+    global _LAST_BLOCKED_LOG
+    now = _time.time() if now is None else now
+    if now - _LAST_BLOCKED_LOG < every:
+        return
+    _LAST_BLOCKED_LOG = now
     try:
-        async with _open_db() as db:
-            async with db.execute(
-                "SELECT title, code FROM doramas WHERE id = ?", (dorama_id,)
-            ) as cur:
-                row = await cur.fetchone()
-                d_title = row[0] if row else raw_title
-                d_code = row[1] if row else 0
+        report = get_reputation().blocked_report()
+        if report:
+            _atomic_write_json(BLOCKED_REPORT_FILE, {str(k): v for k, v in report.items()})
+            for cid, info in sorted(report.items(), key=lambda kv: -kv[1]["blocked"])[:10]:
+                logger.info(f"🚫 [BLOCKED CHANNEL] {info['title']} ({cid}): {info['blocked']} posts, e.g. {info['samples'][:1]}")
+        summary = get_unresolved_queue().summary()
+        if summary:
+            logger.info(f"📋 Unresolved queue: {summary}")
+    except Exception as e:
+        logger.debug(f"Blocked summary skipped: {e}")
 
-        await send_admin_notification(
-            title=d_title,
-            code=d_code,
-            ep_list=ingested,
-            quality=quality,
-            file_size=size,
-            chat_title="Dramalar Hub (Direct Drop)",
-            storage_msg_id=storage_msg_id,
-        )
-    except Exception as ne:
-        logger.debug(f"[DIRECT DROP] Admin notification error: {ne}")
 
-    return True
+async def rescan_recent_history(client, target_ids, channel_locks, days: int, dry_run: bool = False):
+    """Replay the last N days of every donor channel through the normal pipeline (state untouched)."""
+    from datetime import datetime, timedelta, timezone
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    logger.info(f"🔁 Rescan started: last {days} day(s) of {len(target_ids)} channels")
+    total = 0
+    for cid in target_ids:
+        try:
+            batch = []
+            async for m in client.iter_messages(cid, limit=500):
+                if m.date and m.date < cutoff:
+                    break
+                batch.append(m)
+            for m in reversed(batch):
+                lock = channel_locks.get(cid)
+                if lock is None:
+                    continue
+                async with lock:
+                    await process_donor_message(client, m, dry_run=dry_run, advance_state=False, allow_reupload=False)
+                total += 1
+        except FloodWaitError as fe:
+            await asyncio.sleep(fe.seconds + 2)
+        except Exception as e:
+            logger.debug(f"Rescan error for {cid}: {e}")
+        await asyncio.sleep(2.0)
+    logger.info(f"🔁 Rescan finished: {total} messages replayed")
 
 
 async def staggered_catchup_sync(client: TelegramClient, target_ids: List[int], channel_locks: dict, dry_run: bool = False):
@@ -1402,10 +1667,14 @@ async def staggered_catchup_sync(client: TelegramClient, target_ids: List[int], 
             await asyncio.sleep(60)
 
 
-async def run_listener(dry_run: bool = False):
+async def run_listener(dry_run: bool = False, rescan_days: int = 0):
     """Production Telethon event listener for Kdrama channels with Staggered Catchup Sentinel."""
     logger.info("Connecting Telethon client with active session...")
-    client = TelegramClient(SESSION_PATH, API_ID, API_HASH)
+    client = TelegramClient(
+        SESSION_PATH, API_ID, API_HASH,
+        connection_retries=None, retry_delay=3, request_retries=8,
+        auto_reconnect=True, flood_sleep_threshold=30,
+    )
     await client.connect()
 
     if not await client.is_user_authorized():
@@ -1463,38 +1732,43 @@ async def run_listener(dry_run: bool = False):
     else:
         logger.warning("No donor target_ids configured; skipping donor NewMessage handler.")
 
-    # 3. Register real-time push event listener for our own Dramalar storage channel (Instant Admin Drop)
+    # 3. Dramalar (storage) direct drops: buffered so a whole batch is understood together
+    def _storage_batch_done(batch):
+        if not dry_run:
+            update_channel_state(STORAGE_CHANNEL_ID, max(m.id for m in batch))
+
+    drop_buffer = DropBuffer(client, on_done=_storage_batch_done)
+
     @client.on(events.NewMessage(chats=[STORAGE_CHANNEL_ID]))
     async def handle_direct_storage_drop(event: events.NewMessage.Event):
-        async with storage_lock:
-            await process_direct_storage_message(client, event.message)
-            if not dry_run and event.message and event.message.id:
-                update_channel_state(STORAGE_CHANNEL_ID, event.message.id)
+        drop_buffer.add(event.message)
+
+    @client.on(events.MessageEdited(chats=[STORAGE_CHANNEL_ID]))
+    async def handle_direct_storage_edit(event: events.MessageEdited.Event):
+        drop_buffer.add(event.message, force=True)
 
     # Check recent storage channel messages in case any was dropped while offline
     try:
         last_storage_id = load_sync_state().get(str(STORAGE_CHANNEL_ID), 0)
         logger.info(f"Checking Dramalar storage messages for pending direct drops (since msg_id={last_storage_id})...")
         if last_storage_id > 0:
-            async for m in client.iter_messages(STORAGE_CHANNEL_ID, min_id=last_storage_id, limit=30, reverse=True):
-                async with storage_lock:
-                    await process_direct_storage_message(client, m)
-                    if not dry_run and m.id:
-                        update_channel_state(STORAGE_CHANNEL_ID, m.id)
+            async for m in client.iter_messages(STORAGE_CHANNEL_ID, min_id=last_storage_id, limit=100, reverse=True):
+                drop_buffer.add(m)
         else:
-            recent_storage = await client.get_messages(STORAGE_CHANNEL_ID, limit=30)
-            for m in reversed(recent_storage or []):
-                async with storage_lock:
-                    await process_direct_storage_message(client, m)
-                    if not dry_run and m.id:
-                        update_channel_state(STORAGE_CHANNEL_ID, m.id)
+            for m in reversed(await client.get_messages(STORAGE_CHANNEL_ID, limit=30) or []):
+                drop_buffer.add(m)
     except Exception as se:
         logger.debug(f"Storage initial scan error: {se}")
+    poll_task = track_background_task(storage_poll_loop(client, drop_buffer))
+
+    if rescan_days > 0:
+        track_background_task(rescan_recent_history(client, target_ids, channel_locks, rescan_days, dry_run))
 
     # 4. Start background staggered catchup sentinel
     catchup_task = track_background_task(
         staggered_catchup_sync(client, target_ids, channel_locks, dry_run=dry_run)
     )
+    unresolved_task = track_background_task(unresolved_worker(client, channel_locks, dry_run=dry_run))
 
     logger.info("⚡ Autopilot Kdrama Listener is LIVE (Monitoring Donors + Dramalar Direct Drop Hub)...")
     was_disconnected = False
@@ -1519,7 +1793,7 @@ async def run_listener(dry_run: bool = False):
             logger.warning(f"Connection interrupted ({e}), auto-reconnecting in 5 seconds...")
             await asyncio.sleep(5)
 
-    for bg_task in (catchup_task, _SYNC_TASK):
+    for bg_task in (catchup_task, unresolved_task, poll_task, _SYNC_TASK):
         if bg_task and not bg_task.done():
             bg_task.cancel()
 
@@ -1556,4 +1830,11 @@ if __name__ == "__main__":
         logger.error("Another Autopilot listener is already using this session. Exiting duplicate.")
         sys.exit(2)
     is_dry = "--dry-run" in sys.argv
-    asyncio.run(run_listener(dry_run=is_dry))
+    rescan = 0
+    if "--rescan-days" in sys.argv:
+        try:
+            rescan = int(sys.argv[sys.argv.index("--rescan-days") + 1])
+        except (IndexError, ValueError):
+            logger.error("--rescan-days needs a number, e.g. --rescan-days 3")
+            sys.exit(2)
+    asyncio.run(run_listener(dry_run=is_dry, rescan_days=rescan))
