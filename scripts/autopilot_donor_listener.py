@@ -56,6 +56,7 @@ import database  # noqa: E402
 from database import invalidate_search_cache, normalize_search_text, slugify  # noqa: E402
 from scripts.catalog_sync import publish_catalog_snapshot  # noqa: E402
 from scripts.autopilot_matcher import get_index as get_catalog_index  # noqa: E402
+from scripts.autopilot_audit import AuditCollector, build_report  # noqa: E402
 from scripts.autopilot_drops import DropItem, pending_entry, resolve_batch  # noqa: E402
 from scripts.autopilot_reupload import (  # noqa: E402
     ReuploadPolicy,
@@ -886,6 +887,9 @@ TRUST_STATE_FILE = BASE_DIR / "scripts" / "autopilot_channel_trust.json"
 TRUST_OVERRIDES_FILE = BASE_DIR / "scripts" / "autopilot_channel_overrides.json"
 PENDING_DROPS_FILE = BASE_DIR / "scripts" / "pending_drops.json"
 BLOCKED_REPORT_FILE = BASE_DIR / "scripts" / "autopilot_blocked_channels.json"
+AUDIT_REPORT_FILE = BASE_DIR / "scripts" / "autopilot_audit_report.json"
+BACKFILL_TRIGGER = BASE_DIR / "scripts" / ".backfill_missing"
+SUPPRESS_ADMIN_NOTIFY = False  # backfill paytida har qism uchun alohida xabar yubormaslik
 REUPLOAD_TMP_DIR = BASE_DIR / "scripts" / "_reupload_tmp"
 OWN_STORAGE_IDS: set = set()  # autopilot o'zi storage'ga yuborgan xabarlar
 NEW_DORAMA_MIN_RANK = 2  # yangi dorama faqat 720p+ (noma'lum sifat o'tadi)
@@ -1240,7 +1244,8 @@ async def _process_donor_message(
                 d_title = row[0] if row else raw_title
                 d_code = row[1] if row else dorama_id
 
-        await send_admin_notification(
+        if not SUPPRESS_ADMIN_NOTIFY:
+          await send_admin_notification(
             title=d_title,
             code=d_code,
             ep_list=ingested,
@@ -1623,6 +1628,142 @@ async def rescan_recent_history(client, target_ids, channel_locks, days: int, dr
     logger.info(f"🔁 Rescan finished: {total} messages replayed")
 
 
+def classify_for_audit(msg, chat_title: str, chat_username: str, chat_id: int):
+    """Same acceptance rules as the live pipeline, but read-only. Returns (title, eps, quality) or None."""
+    is_video, duration, w, h, _size = get_video_attributes(msg)
+    if not is_video:
+        return None
+    text = getattr(msg, "text", None) or getattr(msg, "message", None) or ""
+    is_vertical = bool(h > 0 and w > 0 and h > w)
+    is_micro = bool(
+        duration <= 900 and ((is_vertical and duration <= 600) or RE_MICRO_DRAMA.search(text))
+    ) and duration <= 900
+    if duration > 0 and ((is_micro and duration < 20) or (not is_micro and duration < 90)):
+        return None
+    if is_subtitle_release(text)[0]:
+        return None
+    if not is_micro and not is_uzbek_dubbed(text, chat_title, chat_username)[0]:
+        if not _safe_reputation("is_trusted", chat_id):
+            return None
+    eps = parse_episodes(text, is_micro=is_micro)
+    title = clean_dorama_title(text)
+    if not eps or not title or len(title) < 2:
+        return None
+    return title, eps, determine_quality(w, h, text=text)
+
+
+async def audit_donor_history(client, target_ids: List[int], days: int):
+    """Scan donor history, compare with the catalog, write a report. Never writes to the DB."""
+    from datetime import datetime, timedelta, timezone
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    logger.info(f"🔎 AUDIT started: last {days} day(s), {len(target_ids)} channels (read-only)")
+    collector = AuditCollector()
+    scanned = 0
+    for idx, cid in enumerate(target_ids, 1):
+        try:
+            chat = await client.get_entity(cid)
+            title = getattr(chat, "title", "") or str(cid)
+            username = (getattr(chat, "username", "") or "").lower()
+            async for m in client.iter_messages(cid, limit=None):
+                if m.date and m.date < cutoff:
+                    break
+                scanned += 1
+                found = classify_for_audit(m, title, username, cid)
+                if found:
+                    collector.add(cid, title, m.id, found[0], found[1], found[2])
+        except FloodWaitError as fe:
+            logger.warning(f"Audit FloodWait: sleeping {fe.seconds + 2}s")
+            await asyncio.sleep(fe.seconds + 2)
+        except Exception as e:
+            logger.warning(f"Audit skipped channel {cid}: {e}")
+        if idx % 10 == 0:
+            logger.info(f"🔎 AUDIT progress: {idx}/{len(target_ids)} channels, {scanned} messages")
+        await asyncio.sleep(1.5)
+
+    known = {}
+    async with _open_db() as db:
+        for key, entry in collector.entries().items():
+            did = await find_dorama_id(db, entry.title, is_micro_drama=False)
+            have = set()
+            if did:
+                async with db.execute(
+                    "SELECT episode_number FROM episodes WHERE dorama_id = ? AND channel_message_id > 0", (did,)
+                ) as cur:
+                    have = {r[0] for r in await cur.fetchall()}
+            known[key] = (did, have)
+    report = build_report(collector.entries(), known)
+    _atomic_write_json(AUDIT_REPORT_FILE, report)
+    logger.info(f"🔎 AUDIT finished: {scanned} messages scanned. {report['summary']} -> {AUDIT_REPORT_FILE.name}")
+    await _send_admin_text(
+        "🔎 <b>Donor audit tugadi</b>\n"
+        f"Yangi doramalar: <b>{report['summary']['new_doramas']}</b> "
+        f"(1-qismdan boshlanadigani: {report['summary']['new_doramas_from_ep1']})\n"
+        f"Qismi yetmaydigan doramalar: <b>{report['summary']['doramas_with_missing_eps']}</b> "
+        f"(jami {report['summary']['missing_eps_total']} qism)\n"
+        "Hisobot: scripts/autopilot_audit_report.json"
+    )
+
+
+async def backfill_missing_episodes(client, channel_locks: Optional[dict] = None):
+    """Fill the 'missing episodes' part of the audit report into EXISTING doramas only."""
+    global SUPPRESS_ADMIN_NOTIFY
+    try:
+        report = json.loads(AUDIT_REPORT_FILE.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.error(f"Backfill: cannot read audit report: {e}")
+        return
+    added, skipped, failed = 0, [], 0
+    SUPPRESS_ADMIN_NOTIFY = True
+    try:
+        for row in report.get("missing", []):
+            did = row["dorama_id"]
+            async with _open_db() as db:
+                async with db.execute("SELECT title, aliases FROM doramas WHERE id = ?", (did,)) as cur:
+                    drow = await cur.fetchone()
+            if not drow:
+                continue
+            db_keys = set(title_variants(drow[0] or ""))
+            for alias in re.split(r"[,;|\n]", drow[1] or ""):
+                db_keys |= set(title_variants(alias))
+            if not (set(title_variants(row["title"])) & db_keys):
+                skipped.append(f"{row['title']} -> #{did} {drow[0]}")
+                continue
+            for ep in row["missing_episodes"]:
+                src = row["sources"].get(str(ep))
+                if not src:
+                    continue
+                try:
+                    msg = await client.get_messages(src[0], ids=src[1])
+                    if not msg:
+                        continue
+                    lock = (channel_locks or {}).get(src[0])
+                    if lock is not None:
+                        async with lock:
+                            ok, _ = await _process_donor_message(client, msg, advance_state=False, allow_reupload=True)
+                    else:
+                        ok, _ = await _process_donor_message(client, msg, advance_state=False, allow_reupload=True)
+                    added += 1 if ok else 0
+                except FloodWaitError as fe:
+                    logger.warning(f"Backfill FloodWait: sleeping {fe.seconds + 2}s")
+                    await asyncio.sleep(fe.seconds + 2)
+                    failed += 1
+                except Exception as e:
+                    logger.warning(f"Backfill failed for {row['title']} ep {ep}: {e}")
+                    failed += 1
+                await asyncio.sleep(3.0)
+            logger.info(f"📥 Backfill: '{row['title']}' (#{did}) done; running total added={added}")
+    finally:
+        SUPPRESS_ADMIN_NOTIFY = False
+    logger.info(f"📥 BACKFILL finished: added={added}, failed={failed}, skipped titles={len(skipped)}")
+    await _send_admin_text(
+        "📥 <b>Yetishmayotgan qismlar to'ldirildi</b>\n"
+        f"Qo'shildi: <b>{added}</b> qism, xato/o'tkazib yuborilgan: {failed}\n"
+        f"Nomi mos kelmagani uchun tegilmagan: {len(skipped)} ta (qo'lda tekshirish kerak)\n"
+        + "\n".join(html.escape(x) for x in skipped[:10])
+    )
+
+
 async def staggered_catchup_sync(client: TelegramClient, target_ids: List[int], channel_locks: dict, dry_run: bool = False):
     """Background incremental sentinel: checks channels for any missed episodes during downtime with anti-flood throttling."""
     logger.info("Initializing Staggered Catchup Sentinel...")
@@ -1667,7 +1808,7 @@ async def staggered_catchup_sync(client: TelegramClient, target_ids: List[int], 
             await asyncio.sleep(60)
 
 
-async def run_listener(dry_run: bool = False, rescan_days: int = 0):
+async def run_listener(dry_run: bool = False, rescan_days: int = 0, audit_days: int = 0):
     """Production Telethon event listener for Kdrama channels with Staggered Catchup Sentinel."""
     logger.info("Connecting Telethon client with active session...")
     client = TelegramClient(
@@ -1761,6 +1902,16 @@ async def run_listener(dry_run: bool = False, rescan_days: int = 0):
         logger.debug(f"Storage initial scan error: {se}")
     poll_task = track_background_task(storage_poll_loop(client, drop_buffer))
 
+    if BACKFILL_TRIGGER.exists():
+        try:
+            BACKFILL_TRIGGER.unlink()
+        except OSError:
+            pass
+        track_background_task(backfill_missing_episodes(client, channel_locks))
+
+    if audit_days > 0:
+        track_background_task(audit_donor_history(client, target_ids, audit_days))
+
     if rescan_days > 0:
         track_background_task(rescan_recent_history(client, target_ids, channel_locks, rescan_days, dry_run))
 
@@ -1837,4 +1988,21 @@ if __name__ == "__main__":
         except (IndexError, ValueError):
             logger.error("--rescan-days needs a number, e.g. --rescan-days 3")
             sys.exit(2)
-    asyncio.run(run_listener(dry_run=is_dry, rescan_days=rescan))
+    audit = 0
+    if "--audit-days" in sys.argv:
+        try:
+            audit = int(sys.argv[sys.argv.index("--audit-days") + 1])
+        except (IndexError, ValueError):
+            logger.error("--audit-days needs a number, e.g. --audit-days 365")
+            sys.exit(2)
+    trigger = BASE_DIR / "scripts" / ".audit_days"
+    if not audit and trigger.exists():
+        try:
+            audit = int(trigger.read_text(encoding="utf-8").strip())
+        except ValueError:
+            audit = 0
+        try:
+            trigger.unlink()
+        except OSError:
+            pass
+    asyncio.run(run_listener(dry_run=is_dry, rescan_days=rescan, audit_days=audit))
