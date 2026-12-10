@@ -197,6 +197,11 @@ class VipStates(StatesGroup):
     waiting_for_receipt = State()
 
 
+class AdminRenameState(StatesGroup):
+
+    waiting_title = State()
+
+
 class AdminDirectDropState(StatesGroup):
 
     waiting_code = State()
@@ -784,6 +789,10 @@ async def show_dorama_detail(
         is_random=is_random,
         is_ongoing=is_ongoing
     )
+    if user_id in config.ADMIN_IDS:
+        markup.inline_keyboard.append([
+            InlineKeyboardButton(text="✏️ Nomini o'zgartirish (admin)", callback_data=f"adm_rename:{dorama_id}")
+        ])
 
 
 
@@ -5116,6 +5125,66 @@ async def _ingest_pending_item(ap, dorama_id: int, item: dict) -> None:
             dorama_id, sub["ep_list"], sub["storage_msg_id"], sub["quality"], sub.get("size", 0),
             allow_same_quality_update=True,
         )
+
+
+@router.callback_query(F.data.startswith("adm_rename:"))
+async def cb_admin_rename(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id not in config.ADMIN_IDS:
+        return await call.answer("Ruxsat yo'q", show_alert=True)
+    dorama_id = int(call.data.split(":", 1)[1])
+    d = await db.get_dorama_by_id(dorama_id)
+    if not d:
+        return await call.answer("Dorama topilmadi", show_alert=True)
+    await state.set_state(AdminRenameState.waiting_title)
+    await state.update_data(rename_id=dorama_id)
+    await call.message.answer(
+        f"✏️ <b>Nomini o'zgartirish</b>\n"
+        f"Hozirgi nom: <b>{html.escape(d['title'])}</b> (Kod: <code>{d['code']}</code>)\n\n"
+        f"Yangi nomni yozing. Bekor qilish: /cancel",
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
+@router.message(AdminRenameState.waiting_title)
+async def msg_admin_rename(message: Message, state: FSMContext):
+    if message.from_user.id not in config.ADMIN_IDS:
+        return
+    txt = (message.text or "").strip()
+    if txt.lower() in ("/cancel", "bekor"):
+        await state.clear()
+        return await message.answer("❌ Bekor qilindi.")
+    data = await state.get_data()
+    result = await db.rename_dorama(int(data.get("rename_id", 0)), txt)
+    if not result["ok"]:
+        reason = result["reason"]
+        if reason == "length":
+            return await message.answer("❌ Nom 2 dan 120 gacha belgi bo'lishi kerak. Qayta yozing yoki /cancel:")
+        if reason == "same":
+            return await message.answer("ℹ️ Bu nom hozirgisi bilan bir xil. Boshqa nom yozing yoki /cancel:")
+        if reason == "conflict":
+            return await message.answer(
+                f"❌ Bu nom boshqa doramada bor: <b>{html.escape(result['other_title'])}</b> "
+                f"(Kod: <code>{result['other_code']}</code>). Boshqa nom yozing yoki /cancel:",
+                parse_mode="HTML",
+            )
+        await state.clear()
+        return await message.answer("❌ Dorama topilmadi.")
+    await state.clear()
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts"))
+    import autopilot_donor_listener as ap
+    try:
+        await asyncio.to_thread(ap.publish_catalog_snapshot, ap.DB_PATH)
+    except Exception:
+        pass
+    await message.answer(
+        f"✅ <b>Nom o'zgartirildi</b>\n"
+        f"Eski: {html.escape(result['old'])}\n"
+        f"Yangi: <b>{html.escape(result['new'])}</b>\n"
+        f"<i>Eski nom qidiruv uchun taxallus sifatida saqlandi.</i>",
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(F.data.startswith("dd_cancel:"))

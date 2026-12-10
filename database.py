@@ -2535,3 +2535,40 @@ async def get_related_seasons(dorama_id: int) -> list:
             "season_num": s_num
         })
     return result
+
+
+MIN_TITLE_LEN = 2
+MAX_TITLE_LEN = 120
+
+
+async def rename_dorama(dorama_id: int, new_title: str) -> dict:
+    """Admin: change a dorama's title. The old title is kept as an alias so search still finds it.
+
+    Returns {"ok": True, "old": str, "new": str} or {"ok": False, "reason": str, ...}.
+    """
+    title = re.sub(r"\s+", " ", (new_title or "")).strip()
+    if len(title) < MIN_TITLE_LEN or len(title) > MAX_TITLE_LEN:
+        return {"ok": False, "reason": "length"}
+    async with aiosqlite.connect(DB_PATH) as conn:
+        async with conn.execute("SELECT title, aliases FROM doramas WHERE id = ?", (dorama_id,)) as cur:
+            row = await cur.fetchone()
+        if not row:
+            return {"ok": False, "reason": "not_found"}
+        old_title, aliases = row[0] or "", row[1] or ""
+        if title == old_title:
+            return {"ok": False, "reason": "same"}
+        key = normalize_search_text(title)
+        async with conn.execute("SELECT id, code, title FROM doramas WHERE id != ?", (dorama_id,)) as cur:
+            for other in await cur.fetchall():
+                if normalize_search_text(other[2] or "") == key:
+                    return {"ok": False, "reason": "conflict", "other_code": other[1], "other_title": other[2]}
+        parts = [a.strip() for a in aliases.split(",") if a.strip()]
+        if old_title and old_title not in parts and normalize_search_text(old_title) != key:
+            parts.append(old_title)
+        await conn.execute(
+            "UPDATE doramas SET title = ?, aliases = ? WHERE id = ?",
+            (title, ", ".join(parts), dorama_id),
+        )
+        await conn.commit()
+    invalidate_search_cache()
+    return {"ok": True, "old": old_title, "new": title}
